@@ -1,5 +1,6 @@
 /**
- * 생성(마지막 작업): 2026-12-15 18:08 (KST) — 익절선 3.5% -> 4% (Worker와 통일)
+ * 생성(마지막 작업): 2026-12-15 18:26 (KST) — 조건검색 편입 즉시 relay가 직접 자동편입 (대시보드 화면 불필요)
+ * 이전 작업: 2026-12-15 18:08 (KST) — 익절선 3.5% -> 4% (Worker와 통일)
  * 이전 작업: 2026-12-15 17:58 (KST) — 손절/익절을 체결 즉시 판정 + 15:50 전량 청산
  * 이전 작업: 2026-09-06 23:00 (KST) — 2차 후보 폰트 3종(Gothic A1, IBM Plex Sans KR, Nanum
  * Gothic) fonttools 검사 전부 100% 통과 — CAPTION_FONT_PATHS에 추가(총 11개 폰트, 전부 한글 완전 지원)
@@ -1913,6 +1914,8 @@ function handleRealtimeMessage(msg) {
         });
         if (hist.length > 60) hist.length = 60;
         queueNameFetch([code]);
+        // 작업: 2026-12-15 18:26 - 편입되는 즉시 relay가 직접 관심종목에 담음 (예전엔 대시보드가 열려 있어야만 담겼음)
+        autoEnterOnConditionHit(code, entry.values["20"] || "");
       }
     }
   }
@@ -2419,6 +2422,74 @@ async function checkWatchlistStopLoss() {
   }
 }
 setInterval(checkWatchlistStopLoss, 2000);
+
+// ---------- 조건검색 편입 즉시 자동편입 — 작업: 2026-12-15 18:26 ----------
+// 작업: 2026-12-15 18:26 - 대시보드 화면이 열려 있어야만 돌던 자동편입을 relay로 이전.
+//   relay가 판정하는 것: 평일 09:01~14:00만 / 당일 신고가 종목 제외 / 같은 포착 이벤트 1회만 처리
+//   Worker가 서버에서 판정하는 것(relay는 결과만 로그): 정원 10개 / 15:15 이후 금지 / 당일 손절 종목 재진입 금지(409/403)
+const AUTO_ENTRY_CUTOFF_MIN = 14 * 60; // 14:00 이후 신규 자동편입 금지 (기존 대시보드 기준과 동일)
+const AUTO_ENTRY_SETTLE_MS = 3000; // 편입 직후엔 신고가 같은 실시간 신호가 아직 안 붙어 있어서 잠깐 기다렸다가 판정
+const AUTO_ENTRY_NAME_WAIT_MS = 3000; // 종목명 조회가 늦으면 최대 이만큼 더 기다림(그래도 없으면 코드로 담음)
+const autoEntrySeen = new Set(); // "YYYY-MM-DD:코드:포착시각" - 같은 포착 이벤트를 두 번 처리하지 않게
+const autoEntryInFlight = new Set();
+function isAutoEntryTimeKST() {
+  const kst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Seoul" }));
+  const day = kst.getDay();
+  if (day === 0 || day === 6) return false;
+  const minutes = kst.getHours() * 60 + kst.getMinutes();
+  return minutes >= 9 * 60 + 1 && minutes < AUTO_ENTRY_CUTOFF_MIN;
+}
+function autoEnterOnConditionHit(code, hitTime) {
+  if (!ADMIN_KEY || !isAutoEntryTimeKST()) return; // 키 미설정(fail closed) / 진입 시간대 밖
+  const kst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Seoul" }));
+  const dateKey = `${kst.getFullYear()}-${kst.getMonth() + 1}-${kst.getDate()}`;
+  const seenKey = `${dateKey}:${code}:${hitTime}`;
+  if (autoEntrySeen.has(seenKey) || autoEntryInFlight.has(code)) return;
+  autoEntrySeen.add(seenKey);
+  autoEntryInFlight.add(code);
+  setTimeout(async () => {
+    try {
+      if (!isAutoEntryTimeKST()) return;
+      if (entriesCache.items.some((x) => x.code === code)) return; // 이미 보유 중
+      const sig = realtimeCache.stock[code];
+      if (sig && sig.isTodayHigh) {
+        console.log(`자동편입 제외(당일 신고가): ${code}`);
+        return;
+      }
+      for (let waited = 0; !stockNameCache[code] && waited < AUTO_ENTRY_NAME_WAIT_MS; waited += 500) {
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      const name = stockNameCache[code] || code;
+      const condName = realtimeCache.condition.name;
+      const label = "자동편입" + (condName ? "(" + condName + ")" : "");
+      const result = await workerRequest("/api/watchlist", "POST", { code, name, sourceBoard: "실시간포착", addedState: label });
+      if (result.ok) {
+        entriesCache.fetchedAt = 0; // 다음 틱에 보유목록을 새로 받아 바로 손절/익절 감시에 포함시킴
+        console.log(`자동편입: ${code} ${name} 진입가 ${result.entryPrice}${result.existing ? " (이미 보유)" : ""}`);
+      } else {
+        console.log(`자동편입 거절: ${code} ${name} - ${result.error || "unknown"}`);
+      }
+    } catch (e) {
+      console.log(`자동편입 실패: ${code} - ${e.message}`);
+    } finally {
+      autoEntryInFlight.delete(code);
+    }
+  }, AUTO_ENTRY_SETTLE_MS);
+}
+
+// 시작 10초 뒤 관리자 키가 Worker에서 통하는지 한 번 확인 - 키가 비었거나 틀리면 자동편입/자동청산이 조용히 멈추므로 로그로 바로 드러나게 함.
+setTimeout(async () => {
+  if (!ADMIN_KEY) {
+    console.log("[경고] ADMIN_KEY 미설정 - 자동편입/자동청산이 전부 중지됩니다");
+    return;
+  }
+  try {
+    const r = await workerRequest("/api/watchlist-entries", "GET");
+    console.log(r.ok ? `관리자 키 확인 OK (보유 ${r.items.length}종목)` : "[경고] 관리자 키 거절됨: " + (r.error || "unknown"));
+  } catch (e) {
+    console.log("[경고] Worker 연결 실패: " + e.message);
+  }
+}, 10000);
 
 // ---------- 15:50 일괄정리 (하루 1회) — 작업: 2026-12-15 17:58 ----------
 // 작업: 2026-12-15 17:58 - 15:15 Worker cron의 장마감정리 후에도 남은 종목을 손익과 무관하게 전량 청산하는 최종 안전망.
