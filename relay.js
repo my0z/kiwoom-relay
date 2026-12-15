@@ -1,5 +1,6 @@
 /**
- * 생성(마지막 작업): 2026-09-06 23:00 (KST) — 2차 후보 폰트 3종(Gothic A1, IBM Plex Sans KR, Nanum
+ * 생성(마지막 작업): 2026-12-15 17:58 (KST) — 손절/익절을 체결 즉시 판정 + 15:50 전량 청산
+ * 이전 작업: 2026-09-06 23:00 (KST) — 2차 후보 폰트 3종(Gothic A1, IBM Plex Sans KR, Nanum
  * Gothic) fonttools 검사 전부 100% 통과 — CAPTION_FONT_PATHS에 추가(총 11개 폰트, 전부 한글 완전 지원)
  * relay - Oracle VM에서 상시 실행되는 중계 서버. 두 역할을 겸함:
  *   1) 키움 Real API 릴레이(주식 스크리너/자동매매용)
@@ -1844,6 +1845,7 @@ function handleRealtimeMessage(msg) {
         isTodayHigh,
         updatedAt: new Date().toISOString(),
       };
+      checkExitOnTick(entry.item);
     } else if (entry.type === "0D" && entry.values) {
       // 주식호가잔량: 121=매도호가총잔량, 125=매수호가총잔량 - 배치(2분 cron)로만 비교하던
       // 매수전환/매수잔량급증/매도잔량급감을 relay가 호가 변동 틱마다 즉시 계산할 수 있게 됨.
@@ -2119,8 +2121,8 @@ setInterval(() => {
 
 connectWebSocket();
 
-// ---------- 관심종목 손절/익절 자동체크 (10초 주기) ----------
-// Worker의 2분 cron(checkWatchlistRiskLevels)보다 훨씬 빠르게 -1.5%/+1.5% 트리거.
+// ---------- 관심종목 손절/익절 자동체크 (체결 즉시 + 2초 주기) — 작업: 2026-12-15 17:58 ----------
+// 작업: 2026-12-15 17:58 - 보유 종목의 체결가가 들어오는 즉시 판정하고, 2초 주기 체크는 놓친 건을 잡는 안전망으로 유지.
 // relay는 이미 웹소켓으로 실시간가를 들고 있으므로 키움 TR 호출 없이 즉시 계산 가능.
 const AUTO_REMOVE_PNL_PCT = -1.5; // 손절
 const AUTO_TAKE_PROFIT_PNL_PCT = 3.5; // 익절
@@ -2380,36 +2382,46 @@ setInterval(() => {
   }
 }, 30000);
 
+// 작업: 2026-12-15 17:58 - 청산 조건 판정 + Worker에 삭제 요청. 체결이 몰릴 때 같은 종목을 중복 요청하지 않게 진행중 목록으로 막음.
+const exitInFlight = new Set();
+async function checkExit(item) {
+  const q = realtimeCache.stock[item.code];
+  if (!q || !q.price || exitInFlight.has(item.code)) return; // 실시간가 미수신이면 다음 체결/틱에 재시도
+  const pnlPct = ((q.price - item.entry_price) / item.entry_price) * 100;
+  if (pnlPct > AUTO_REMOVE_PNL_PCT && pnlPct < AUTO_TAKE_PROFIT_PNL_PCT) return;
+  if (!ADMIN_KEY || !isTradingActiveKST()) return; // 키 미설정(fail closed) / 15:50 이후 자동매매 중지
+  const reason = pnlPct >= AUTO_TAKE_PROFIT_PNL_PCT ? "익절" : "손절";
+  exitInFlight.add(item.code);
+  try {
+    const result = await workerRequest("/api/watchlist/auto-remove", "POST", { code: item.code, pnlPct, name: stockNameCache[item.code] });
+    if (!result.ok) throw new Error(result.error || "unknown");
+    entriesCache.items = entriesCache.items.filter((x) => x.code !== item.code); // 즉시 캐시에서도 제거(중복삭제 요청 방지)
+    console.log(`${reason} 자동삭제: ${item.code} (${pnlPct.toFixed(2)}%)`);
+  } catch (e) {
+    console.log(`${reason} 자동삭제 요청 실패: ${item.code} - ${e.message}`);
+  } finally {
+    setTimeout(() => exitInFlight.delete(item.code), 1000); // 실패 시 체결마다 연속 재요청하지 않게 1초 쉼
+  }
+}
+function checkExitOnTick(code) {
+  const item = entriesCache.items.find((x) => x.code === code);
+  if (item) checkExit(item);
+}
 async function checkWatchlistStopLoss() {
   if (!ADMIN_KEY) return; // 키 미설정이면 조용히 스킵 (fail closed)
   if (!isTradingActiveKST()) return; // 15:50 이후 자동매매 중지
   try {
     const items = await getWatchlistEntriesCached();
-    if (!items.length) return;
-    for (const item of items) {
-      const q = realtimeCache.stock[item.code];
-      if (!q || !q.price) continue; // 아직 실시간가 미수신 - 다음 틱에 재시도
-      const pnlPct = ((q.price - item.entry_price) / item.entry_price) * 100;
-      if (pnlPct <= AUTO_REMOVE_PNL_PCT || pnlPct >= AUTO_TAKE_PROFIT_PNL_PCT) {
-        const reason = pnlPct >= AUTO_TAKE_PROFIT_PNL_PCT ? "익절" : "손절";
-        try {
-          await workerRequest("/api/watchlist/auto-remove", "POST", { code: item.code, pnlPct, name: stockNameCache[item.code] });
-          entriesCache.items = entriesCache.items.filter((x) => x.code !== item.code); // 즉시 캐시에서도 제거(중복삭제 요청 방지)
-          console.log(`${reason} 자동삭제: ${item.code} (${pnlPct.toFixed(2)}%)`);
-        } catch (e) {
-          console.log(`${reason} 자동삭제 요청 실패: ${item.code} - ${e.message}`);
-        }
-      }
-    }
+    for (const item of items) await checkExit(item);
   } catch (e) {
     console.log("관심종목 손절체크 실패: " + e.message);
   }
 }
 setInterval(checkWatchlistStopLoss, 2000);
 
-// ---------- 15:50 일괄정리 (하루 1회) ----------
-// 15:50부터는 신규 매매/자동삭제가 전부 중지되는데, 그 직전 시점 기준으로 조건(+3.5%/-1.5%)에
-// 걸려있는 종목들은 중지되기 전에 한 번 정리해줌. 이후(15:50~장마감)엔 다시 매매중지 유지.
+// ---------- 15:50 일괄정리 (하루 1회) — 작업: 2026-12-15 17:58 ----------
+// 작업: 2026-12-15 17:58 - 15:15 Worker cron의 장마감정리 후에도 남은 종목을 손익과 무관하게 전량 청산하는 최종 안전망.
+// 예전엔 +3.5%/-1.5%에 걸린 종목만 보내서 그 사이 종목이 밤을 넘겨 개장 갭 손실로 이어졌음.
 let finalSweepDoneToday = null;
 async function runFinalSweep() {
   const kst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Seoul" }));
@@ -2427,9 +2439,7 @@ async function runFinalSweep() {
       const q = realtimeCache.stock[item.code];
       if (!q || !q.price) continue;
       const pnlPct = ((q.price - item.entry_price) / item.entry_price) * 100;
-      if (pnlPct >= AUTO_TAKE_PROFIT_PNL_PCT || pnlPct <= AUTO_REMOVE_PNL_PCT) {
-        items.push({ code: item.code, pnlPct });
-      }
+      items.push({ code: item.code, pnlPct });
     }
     const result = await workerRequest("/api/watchlist/final-sweep", "POST", { items });
     if (result.ok) {
